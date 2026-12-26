@@ -186,11 +186,10 @@ class EmailClient:
         if email_message.is_multipart():
             for part in email_message.walk():
                 content_type = part.get_content_type()
-                content_disposition = str(part.get("Content-Disposition", ""))
+                filename = part.get_filename()
 
-                # Handle attachments
-                if "attachment" in content_disposition:
-                    filename = part.get_filename()
+                # List named files regardless of inline or attachment disposition.
+                if filename or part.get_content_disposition() == "attachment":
                     if filename:
                         attachments.append(filename)
                 # Handle text parts - prefer text/plain
@@ -812,7 +811,11 @@ class EmailClient:
         save_path: str,
         mailbox: str = "INBOX",
     ) -> dict[str, Any]:
-        """Download a specific attachment from an email and save it to disk.
+        """Download a named attachment from an email and save it to disk.
+
+        Attached messages (message/rfc822) are serialized from parsed content.
+        Their downloaded bytes are not guaranteed to match the original message
+        bytes and must not be used as an unmodified evidentiary export.
 
         Args:
             email_id: The UID of the email containing the attachment.
@@ -853,13 +856,15 @@ class EmailClient:
 
             if email_message.is_multipart():
                 for part in email_message.walk():
-                    content_disposition = str(part.get("Content-Disposition", ""))
-                    if "attachment" in content_disposition:
-                        filename = part.get_filename()
-                        if filename == attachment_name:
-                            attachment_data = part.get_payload(decode=True)
-                            mime_type = part.get_content_type()
-                            break
+                    filename = part.get_filename()
+                    if filename and filename == attachment_name:
+                        attachment_data = part.get_payload(decode=True)
+                        mime_type = part.get_content_type()
+                        if mime_type == "message/rfc822" and part.is_multipart():
+                            # Serialize the enclosed message, not its attachment wrapper.
+                            # This reconstruction does not preserve the original wire bytes.
+                            attachment_data = b"".join(message.as_bytes() for message in part.get_payload())
+                        break
 
             if attachment_data is None:
                 msg = f"Attachment '{attachment_name}' not found in email {email_id}"
