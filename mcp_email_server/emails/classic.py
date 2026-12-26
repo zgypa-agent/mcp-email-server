@@ -1283,8 +1283,14 @@ class EmailClient:
             await _send_imap_id(imap)
             await imap.select(_quote_mailbox(source_mailbox))
 
-            # Check if MOVE is supported (RFC 6851) via protocol capabilities
-            has_move = hasattr(imap.protocol, "capabilities") and b"MOVE" in imap.protocol.capabilities
+            capabilities = {
+                (value.decode("ascii") if isinstance(value, bytes) else value).upper()
+                for value in getattr(imap.protocol, "capabilities", ())
+            }
+            has_move = "MOVE" in capabilities
+            if not has_move and "UIDPLUS" not in capabilities:
+                # Refuse before copying: source removal cannot be completed safely.
+                return [], list(email_ids)
 
             for email_id in email_ids:
                 try:
@@ -1302,7 +1308,11 @@ class EmailClient:
                         if copy_result[0] == "OK":
                             store_result = await imap.uid("store", email_id, "+FLAGS", r"(\Deleted)")
                             if store_result[0] == "OK":
-                                moved_ids.append(email_id)
+                                expunge_result = await imap.uid("expunge", email_id)
+                                if expunge_result[0] == "OK":
+                                    moved_ids.append(email_id)
+                                else:
+                                    failed_ids.append(email_id)
                             else:
                                 failed_ids.append(email_id)
                         else:
@@ -1312,10 +1322,6 @@ class EmailClient:
                     logger.error(f"Failed to move email {email_id}: {e}")
                     failed_ids.append(email_id)
 
-            # Never use mailbox-wide EXPUNGE: it could destroy unrelated messages.
-            # Without UIDPLUS, retain the copied originals with their Deleted flag.
-            if moved_ids and not has_move and b"UIDPLUS" in imap.protocol.capabilities:
-                await imap.uid("expunge", ",".join(moved_ids))
         finally:
             try:
                 await imap.logout()
